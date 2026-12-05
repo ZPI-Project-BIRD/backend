@@ -106,6 +106,29 @@ class ProjectServiceTests {
     }
 
     @Test
+    void correctionsReplaceRawDetectionsAndDeletionsHideThem() {
+        UUID organizationId = UUID.randomUUID();
+        UUID projectId = UUID.randomUUID();
+        UUID jobId = UUID.randomUUID();
+        var raw = new FeatureDetections.Detection(UUID.randomUUID(), jobId, "[]");
+        var removed = new FeatureDetections.Detection(UUID.randomUUID(), jobId, "[]");
+        var untouched = new FeatureDetections.Detection(UUID.randomUUID(), jobId, "[]");
+        var correction = new DetectionState(raw.id(), projectId, "sheet", jobId, raw.id(),
+            "[1]", false, 1, "editor", null, null, null);
+        var deletion = new DetectionState(removed.id(), projectId, "sheet", jobId, removed.id(),
+            "[]", true, 1, "editor", null, null, null);
+        when(projects.findById(organizationId, projectId))
+            .thenReturn(Optional.of(new Project(projectId, "Area", organizationId,
+                new Project.Coordinates(16, 51), new Project.Coordinates(17, 50))));
+        when(projects.getDetections(projectId))
+            .thenReturn(List.of(new FeatureDetections("sheet", List.of(raw, removed, untouched))));
+        when(annotations.findAll(projectId)).thenReturn(List.of(correction, deletion));
+
+        assertEquals(List.of(new FeatureDetections("sheet", List.of(untouched, correction.toDetection()))),
+            projectService.getDetections(organizationId, projectId));
+    }
+
+    @Test
     void doesNotExposeFeaturesForProjectOutsideOrganization() {
         UUID organizationId = UUID.randomUUID();
         UUID projectId = UUID.randomUUID();

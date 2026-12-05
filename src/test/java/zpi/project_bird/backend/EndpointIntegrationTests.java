@@ -12,7 +12,7 @@ import jakarta.servlet.http.Cookie;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -25,12 +25,14 @@ import tools.jackson.databind.ObjectMapper;
 import software.amazon.awssdk.services.lambda.LambdaClient;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import zpi.project_bird.backend.downloader.DownloaderClient;
+import zpi.project_bird.backend.project.ProcessingRepository;
 
-@EnabledIfEnvironmentVariable(named = "BIRD_INTEGRATION_TESTS", matches = "true")
+@Tag("integration")
 @SpringBootTest(properties = {
-    "spring.datasource.url=${BIRD_TEST_DATABASE_URL:jdbc:postgresql://127.0.0.1:5432/bird_endpoint_test_20261113}",
-    "spring.datasource.username=app", "spring.datasource.password=app",
-    "spring.data.redis.url=redis://127.0.0.1:6379/2",
+    "spring.datasource.url=${BIRD_TEST_DATABASE_URL}",
+    "spring.datasource.username=${BIRD_TEST_DATABASE_USERNAME:app}",
+    "spring.datasource.password=${BIRD_TEST_DATABASE_PASSWORD:app}",
+    "spring.data.redis.url=${BIRD_TEST_REDIS_URL:redis://127.0.0.1:6379/2}",
     "spring.session.data.redis.namespace=bird:endpoint-tests", "spring.session.timeout=2m",
     "server.servlet.session.cookie.secure=false"
 })
@@ -40,6 +42,7 @@ class EndpointIntegrationTests {
     @Autowired DSLContext dsl;
     @Autowired ObjectMapper json;
     @Autowired PasswordEncoder passwords;
+    @Autowired ProcessingRepository processing;
     @MockitoBean DownloaderClient downloader;
     @MockitoBean LambdaClient lambda;
     @MockitoBean SqsClient sqs;
@@ -147,6 +150,28 @@ class EndpointIntegrationTests {
         mvc.perform(get("/api/me").cookie(login("viewer"))).andExpect(status().isOk());
         mvc.perform(as(post("/api/users/" + userId("admin") + "/ban"), "admin")
             .content("{\"reason\":\"Test\"}")).andExpect(status().isForbidden());
+    }
+
+    @Test void logoutInvalidatesTheSession() throws Exception {
+        Cookie session = login("viewer");
+        mvc.perform(post("/api/auth/logout").cookie(session).with(csrf()))
+            .andExpect(status().isNoContent());
+        mvc.perform(get("/api/me").cookie(session)).andExpect(status().isUnauthorized());
+    }
+
+    @Test void passwordResetIsScopedToTheOrganization() throws Exception {
+        String path = "/users/viewer/password";
+        String payload = "{\"newPassword\":\"Replacement123!\"}";
+        mvc.perform(as(patch(ORGS + "/" + ORG + path), "owner").content(payload))
+            .andExpect(status().isForbidden());
+        mvc.perform(as(patch(ORGS + "/" + OTHER_ORG + path), "admin").content(payload))
+            .andExpect(status().isNotFound());
+        login("viewer");
+        mvc.perform(as(patch(ORGS + "/" + ORG + path), "admin").content(payload))
+            .andExpect(status().isNoContent());
+        mvc.perform(post("/api/auth/login").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"username\":\"viewer\",\"password\":\"Password123!\"}"))
+            .andExpect(status().isUnauthorized());
     }
 
     @Test void annotationsAreVersionedVerifiedAndAudited() throws Exception {
@@ -337,10 +362,35 @@ class EndpointIntegrationTests {
         verifyNoInteractions(downloader);
     }
 
+    @Test void staleDiscoveryAttemptCannotFinishItsReplacement() {
+        UUID stale = UUID.randomUUID();
+        UUID current = UUID.randomUUID();
+        processing.start(PROJECT, stale);
+        processing.start(PROJECT, current);
+
+        assertFalse(processing.finish(PROJECT, stale, null));
+        assertEquals("RUNNING", processing.discovery(PROJECT).status());
+        assertTrue(processing.finish(PROJECT, current, null));
+        assertEquals("SUCCEEDED", processing.discovery(PROJECT).status());
+    }
+
+    @Test void queuePositionCountsOlderEligibleJobsFromOtherProjects() {
+        dsl.execute("update geoportal.recognition_jobs set status = '0_PENDING' where id = ?", JOB);
+        dsl.execute("""
+            insert into geoportal.recognition_jobs (project_id, feature_id, status, created_at, started_at)
+            values (?, 'other-sheet', '1_STARTED', now() - interval '1 hour', now() - interval '1 hour')
+            """, OTHER_PROJECT);
+
+        assertEquals(new ProcessingRepository.QueuePosition(2, 2, 1, 2), processing.queuePosition(PROJECT));
+        dsl.execute("update geoportal.features set downloaded_at = null where id = 'other-sheet'");
+        assertEquals(new ProcessingRepository.QueuePosition(1, 1, 1, 1), processing.queuePosition(PROJECT));
+    }
+
     @Test void projectCreationStartsDiscoveryAndKeepsFailedProjectsRecoverable() throws Exception {
         String payload = "{\"name\":\"New area\",\"topLeft\":{\"longitude\":16,\"latitude\":51},\"bottomRight\":{\"longitude\":16.01,\"latitude\":50.99}}";
         var result = mvc.perform(as(post(ORGS + "/" + ORG + "/projects"), "editor").content(payload)).andExpect(status().isCreated()).andReturn();
         UUID created = UUID.fromString(json.readTree(result.getResponse().getContentAsString()).get("id").asText());
+        assertTrue(result.getResponse().getHeader("Location").endsWith(ORGS + "/" + ORG + "/projects/" + created));
         verify(downloader).discoverFeatures(created);
         doThrow(new IllegalStateException("offline")).when(downloader).discoverFeatures(any());
         mvc.perform(as(post(ORGS + "/" + ORG + "/projects"), "editor").content(payload)).andExpect(status().isBadGateway());
